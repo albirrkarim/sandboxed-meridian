@@ -15,12 +15,17 @@ import {
   recordClaim,
   recordClose,
   getTrackedPosition,
+  getTrackedPositions,
   minutesOutOfRange,
   syncOpenPositions,
+  getSandboxAccount,
+  updateSandboxCash,
+  setSandboxEquitySnapshot,
 } from "../state.js";
 import { recordPerformance } from "../lessons.js";
 import { isBaseMintOnCooldown, isPoolOnCooldown } from "../pool-memory.js";
-import { normalizeMint } from "./wallet.js";
+import { normalizeMint, getSolUsdPrice } from "./wallet.js";
+import { getPoolDetail } from "./screening.js";
 
 // ─── Lazy SDK loader ───────────────────────────────────────────
 // @meteora-ag/dlmm → @coral-xyz/anchor uses CJS directory imports
@@ -90,6 +95,184 @@ export async function getActiveBin({ pool_address }) {
   };
 }
 
+function isSandboxMode() {
+  return !!config.sandbox?.enabled;
+}
+
+function getPositionWalletAddress() {
+  try {
+    return getWallet().publicKey.toString();
+  } catch {
+    return isSandboxMode() ? "sandbox-paper-wallet" : null;
+  }
+}
+
+function roundUsd(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function roundSol(value) {
+  return Math.round((Number(value) || 0) * 1e6) / 1e6;
+}
+
+function buildSandboxPositionId() {
+  return `sandbox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+async function getSandboxPoolSnapshot(tracked) {
+  let activeBin = tracked.active_bin_at_deploy ?? tracked.bin_range?.active ?? null;
+  let currentPrice = tracked.sandbox_entry_pool_price ?? null;
+  let feeRate = tracked.initial_fee_tvl_24h ?? tracked.fee_tvl_ratio ?? 0;
+  let binStep = tracked.bin_step ?? null;
+
+  try {
+    const pool = await getPool(tracked.pool);
+    const active = await pool.getActiveBin();
+    activeBin = active.binId;
+    currentPrice = Number(pool.fromPricePerLamport(Number(active.price)));
+    if (binStep == null) binStep = pool.lbPair?.binStep ?? null;
+  } catch (error) {
+    log("sandbox_warn", `Failed to fetch active bin for ${tracked.pool}: ${error.message}`);
+  }
+
+  try {
+    const detail = await getPoolDetail({ pool_address: tracked.pool, timeframe: config.screening.timeframe });
+    const fallbackFee = detail?.fee_active_tvl_ratio > 0
+      ? Number(detail.fee_active_tvl_ratio)
+      : detail?.active_tvl > 0
+        ? (Number(detail.fee || 0) / Number(detail.active_tvl || 1)) * 100
+        : feeRate;
+    if (Number.isFinite(fallbackFee) && fallbackFee >= 0) feeRate = fallbackFee;
+    if ((!Number.isFinite(currentPrice) || currentPrice <= 0) && Number(detail?.pool_price) > 0) {
+      currentPrice = Number(detail.pool_price);
+    }
+    if (binStep == null && detail?.dlmm_params?.bin_step != null) {
+      binStep = Number(detail.dlmm_params.bin_step);
+    }
+  } catch (error) {
+    log("sandbox_warn", `Failed to fetch pool detail for ${tracked.pool}: ${error.message}`);
+  }
+
+  return {
+    activeBin,
+    currentPrice: Number.isFinite(currentPrice) && currentPrice > 0 ? currentPrice : tracked.sandbox_entry_pool_price ?? null,
+    feeRate: Number.isFinite(feeRate) ? feeRate : 0,
+    binStep,
+  };
+}
+
+async function buildSandboxPositionView(tracked) {
+  const snapshot = await getSandboxPoolSnapshot(tracked);
+  const entryPrice = Number(tracked.sandbox_entry_pool_price || 0);
+  const currentPrice = Number(snapshot.currentPrice || entryPrice || 0);
+  const lowerBin = tracked.bin_range?.min ?? null;
+  const upperBin = tracked.bin_range?.max ?? null;
+  const activeBin = snapshot.activeBin;
+  const inRange = lowerBin != null && upperBin != null && activeBin != null
+    ? activeBin >= lowerBin && activeBin <= upperBin
+    : true;
+  const distanceBins = lowerBin != null && upperBin != null && activeBin != null
+    ? activeBin < lowerBin
+      ? lowerBin - activeBin
+      : activeBin > upperBin
+        ? activeBin - upperBin
+        : 0
+    : 0;
+
+  const deployedAtMs = tracked.deployed_at ? new Date(tracked.deployed_at).getTime() : Date.now();
+  const ageMinutes = Math.max(0, Math.floor((Date.now() - deployedAtMs) / 60000));
+  const ageDays = ageMinutes / 1440;
+  const initialUsd = Number(tracked.initial_value_usd || 0);
+
+  const rawPriceMovePct = entryPrice > 0 && currentPrice > 0
+    ? ((currentPrice / entryPrice) - 1) * 100
+    : 0;
+  const baseExposure = Math.max(0, Number(config.sandbox.priceExposurePct || 35)) / 100;
+  const directionalExposure = inRange ? baseExposure : Math.min(0.85, baseExposure + 0.2);
+  const directionalPnlPct = rawPriceMovePct * directionalExposure;
+  const rangePenaltyPct = distanceBins * Number(config.sandbox.outOfRangePenaltyPerBinPct || 0.4);
+
+  const feeRateDailyPct = Math.max(0, Number(snapshot.feeRate || 0));
+  const feeCapture = Math.max(0, Number(config.sandbox.feeCapturePct || 65)) / 100;
+  const feeMultiplier = inRange ? 1 : Math.max(0.15, 1 - distanceBins / 20);
+  const totalFeesEarnedUsd = initialUsd > 0
+    ? initialUsd * (feeRateDailyPct / 100) * ageDays * feeCapture * feeMultiplier
+    : 0;
+
+  const claimedFeesUsd = Number(tracked.total_fees_claimed_usd || 0);
+  const unclaimedFeesUsd = Math.max(0, totalFeesEarnedUsd - claimedFeesUsd);
+  const currentValueUsd = Math.max(0, initialUsd * (1 + ((directionalPnlPct - rangePenaltyPct) / 100)));
+  const pnlUsd = (currentValueUsd + totalFeesEarnedUsd) - initialUsd;
+  const pnlPct = initialUsd > 0 ? (pnlUsd / initialUsd) * 100 : 0;
+
+  if (inRange) markInRange(tracked.position);
+  else markOutOfRange(tracked.position);
+
+  return {
+    position: tracked.position,
+    pool: tracked.pool,
+    pair: tracked.pool_name || tracked.pool,
+    base_mint: tracked.base_mint || null,
+    lower_bin: lowerBin,
+    upper_bin: upperBin,
+    active_bin: activeBin,
+    in_range: inRange,
+    unclaimed_fees_usd: roundUsd(unclaimedFeesUsd),
+    unclaimed_fees_true_usd: roundUsd(unclaimedFeesUsd),
+    total_value_usd: roundUsd(currentValueUsd),
+    total_value_true_usd: roundUsd(currentValueUsd),
+    collected_fees_usd: roundUsd(claimedFeesUsd),
+    collected_fees_true_usd: roundUsd(claimedFeesUsd),
+    pnl_usd: roundUsd(pnlUsd),
+    pnl_true_usd: roundUsd(pnlUsd),
+    pnl_pct: roundUsd(pnlPct),
+    pnl_pct_derived: roundUsd(pnlPct),
+    pnl_pct_diff: 0,
+    pnl_pct_suspicious: false,
+    fee_per_tvl_24h: roundUsd(feeRateDailyPct),
+    age_minutes: ageMinutes,
+    minutes_out_of_range: !inRange ? minutesOutOfRange(tracked.position) : 0,
+    instruction: tracked.instruction ?? null,
+    sandbox: true,
+    sandbox_model: {
+      current_price: currentPrice,
+      entry_price: entryPrice,
+      raw_price_move_pct: roundUsd(rawPriceMovePct),
+      directional_pnl_pct: roundUsd(directionalPnlPct),
+      range_penalty_pct: roundUsd(rangePenaltyPct),
+      total_fees_earned_usd: roundUsd(totalFeesEarnedUsd),
+      claimed_fees_usd: roundUsd(claimedFeesUsd),
+    },
+  };
+}
+
+async function refreshSandboxEquity(positions = null) {
+  const openPositions = positions || await Promise.all(
+    getTrackedPositions(true)
+      .filter((pos) => pos.sandbox_mode)
+      .map((pos) => buildSandboxPositionView(pos))
+  );
+
+  const solPrice = await getSolUsdPrice();
+  const sandbox = getSandboxAccount();
+  const cashSol = Number(sandbox.cash_sol || 0);
+  const positionsValueUsd = openPositions.reduce((sum, pos) => sum + (pos.total_value_true_usd || 0), 0);
+  const unclaimedFeesUsd = openPositions.reduce((sum, pos) => sum + (pos.unclaimed_fees_true_usd || 0), 0);
+  const equityUsd = (cashSol * solPrice) + positionsValueUsd + unclaimedFeesUsd;
+  const equitySol = solPrice > 0 ? equityUsd / solPrice : cashSol;
+
+  setSandboxEquitySnapshot({
+    equity_usd: equityUsd,
+    equity_sol: equitySol,
+    cash_sol: cashSol,
+    open_positions: openPositions.length,
+    positions_value_usd: positionsValueUsd,
+    unclaimed_fees_usd: unclaimedFeesUsd,
+  });
+
+  return openPositions;
+}
+
 // ─── Deploy Position ───────────────────────────────────────────
 export async function deployPosition({
   pool_address,
@@ -117,6 +300,78 @@ export async function deployPosition({
   if (isPoolOnCooldown(pool_address)) {
     log("deploy", `Pool ${pool_address.slice(0, 8)} is on cooldown — skipping`);
     return { success: false, error: "Pool on cooldown — was recently closed with a cooldown reason. Try a different pool." };
+  }
+
+  if (isSandboxMode()) {
+    const finalAmountY = amount_y ?? amount_sol ?? 0;
+    const finalAmountX = amount_x ?? 0;
+    const sandbox = getSandboxAccount();
+    if (finalAmountY <= 0) {
+      return { success: false, error: "Sandbox deploy requires a positive SOL amount" };
+    }
+    if ((sandbox.cash_sol || 0) < finalAmountY) {
+      return {
+        success: false,
+        error: `Sandbox cash too low: have ${roundSol(sandbox.cash_sol || 0)} SOL, need ${roundSol(finalAmountY)} SOL`,
+      };
+    }
+
+    const pool = await getPool(pool_address).catch(() => null);
+    const activeBin = pool ? await pool.getActiveBin().catch(() => null) : null;
+    const actualBinStep = bin_step ?? pool?.lbPair?.binStep ?? null;
+    const activePrice = activeBin && pool ? Number(pool.fromPricePerLamport(Number(activeBin.price))) : null;
+    const solPrice = await getSolUsdPrice();
+    if (!(Number.isFinite(solPrice) && solPrice > 0)) {
+      return {
+        success: false,
+        error: "Sandbox deploy blocked because SOL/USD price is unavailable. Retry after the price feed recovers.",
+      };
+    }
+    const initialUsd = Number(initial_value_usd || 0) > 0
+      ? Number(initial_value_usd)
+      : finalAmountY * solPrice;
+    const positionId = buildSandboxPositionId();
+    const minBinId = activeBin ? activeBin.binId - activeBinsBelow : null;
+    const maxBinId = activeBin ? activeBin.binId + activeBinsAbove : null;
+
+    trackPosition({
+      position: positionId,
+      pool: pool_address,
+      pool_name,
+      strategy: activeStrategy,
+      bin_range: { min: minBinId, max: maxBinId, bins_below: activeBinsBelow, bins_above: activeBinsAbove, active: activeBin?.binId ?? null },
+      bin_step: actualBinStep,
+      volatility,
+      fee_tvl_ratio,
+      organic_score,
+      amount_sol: finalAmountY,
+      amount_x: finalAmountX,
+      active_bin: activeBin?.binId ?? null,
+      initial_value_usd: initialUsd,
+      base_mint: pool?.lbPair?.tokenXMint?.toString?.() || null,
+      sandbox_mode: true,
+      sandbox_entry_pool_price: activePrice,
+      sandbox_entry_sol_price: solPrice,
+    });
+    updateSandboxCash(-finalAmountY, `Deploy ${finalAmountY} SOL into ${pool_name || pool_address.slice(0, 8)}`);
+    _positionsCacheAt = 0;
+
+    return {
+      success: true,
+      sandbox: true,
+      position: positionId,
+      pool: pool_address,
+      pool_name,
+      bin_range: { min: minBinId, max: maxBinId, active: activeBin?.binId ?? null },
+      price_range: null,
+      bin_step: actualBinStep,
+      base_fee: base_fee ?? null,
+      strategy: activeStrategy,
+      wide_range: activeBinsBelow + activeBinsAbove > 69,
+      amount_x: finalAmountX,
+      amount_y: finalAmountY,
+      message: "SANDBOX — virtual position opened",
+    };
   }
 
   if (process.env.DRY_RUN === "true") {
@@ -355,6 +610,25 @@ async function fetchDlmmPnlForPool(poolAddress, walletAddress) {
 export async function getPositionPnl({ pool_address, position_address }) {
   pool_address = normalizeMint(pool_address);
   position_address = normalizeMint(position_address);
+  if (isSandboxMode()) {
+    const tracked = getTrackedPosition(position_address);
+    if (!tracked || tracked.closed || !tracked.sandbox_mode) return { error: "Sandbox position not found" };
+    const pos = await buildSandboxPositionView(tracked);
+    return {
+      pnl_usd: pos.pnl_usd,
+      pnl_pct: pos.pnl_pct,
+      current_value_usd: pos.total_value_true_usd,
+      unclaimed_fee_usd: pos.unclaimed_fees_true_usd,
+      all_time_fees_usd: pos.sandbox_model?.total_fees_earned_usd ?? pos.unclaimed_fees_true_usd,
+      fee_per_tvl_24h: pos.fee_per_tvl_24h,
+      in_range: pos.in_range,
+      lower_bin: pos.lower_bin,
+      upper_bin: pos.upper_bin,
+      active_bin: pos.active_bin,
+      age_minutes: pos.age_minutes,
+      sandbox: true,
+    };
+  }
   const walletAddress = getWallet().publicKey.toString();
   try {
     const byAddress = await fetchDlmmPnlForPool(pool_address, walletAddress);
@@ -425,6 +699,35 @@ function deriveLpAgentPnlPct(lpData, solMode = false) {
 
 // ─── Get My Positions ──────────────────────────────────────────
 export async function getMyPositions({ force = false, silent = false } = {}) {
+  if (isSandboxMode()) {
+    if (!force && _positionsCache && Date.now() - _positionsCacheAt < POSITIONS_CACHE_TTL) {
+      return _positionsCache;
+    }
+    if (_positionsInflight) return _positionsInflight;
+
+    _positionsInflight = (async () => {
+      try {
+        const tracked = getTrackedPositions(true).filter((pos) => pos.sandbox_mode);
+        const positions = await Promise.all(tracked.map((pos) => buildSandboxPositionView(pos)));
+        await refreshSandboxEquity(positions);
+
+        const result = {
+          wallet: getPositionWalletAddress(),
+          total_positions: positions.length,
+          positions,
+          sandbox: true,
+        };
+        _positionsCache = result;
+        _positionsCacheAt = Date.now();
+        return result;
+      } finally {
+        _positionsInflight = null;
+      }
+    })();
+
+    return _positionsInflight;
+  }
+
   if (!force && _positionsCache && Date.now() - _positionsCacheAt < POSITIONS_CACHE_TTL) {
     return _positionsCache;
   }
@@ -603,6 +906,14 @@ export async function getMyPositions({ force = false, silent = false } = {}) {
 
 // ─── Get Positions for Any Wallet ─────────────────────────────
 export async function getWalletPositions({ wallet_address }) {
+  if (isSandboxMode()) {
+    const ownWallet = getPositionWalletAddress();
+    if (wallet_address !== ownWallet) {
+      return { wallet: wallet_address, total_positions: 0, positions: [], sandbox: true };
+    }
+    return getMyPositions({ force: true, silent: true });
+  }
+
   try {
     const DLMM_PROGRAM = new PublicKey("LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo");
 
@@ -676,6 +987,34 @@ export async function searchPools({ query, limit = 10 }) {
 // ─── Claim Fees ────────────────────────────────────────────────
 export async function claimFees({ position_address }) {
   position_address = normalizeMint(position_address);
+  if (isSandboxMode()) {
+    const tracked = getTrackedPosition(position_address);
+    if (!tracked || tracked.closed || !tracked.sandbox_mode) {
+      return { success: false, error: "Sandbox position not found" };
+    }
+
+    const pos = await buildSandboxPositionView(tracked);
+    const feesUsd = Number(pos.unclaimed_fees_true_usd || 0);
+    if (feesUsd <= 0) {
+      return { success: false, error: "No sandbox fees available to claim" };
+    }
+
+    const solPrice = await getSolUsdPrice();
+    const creditedSol = solPrice > 0 ? feesUsd / solPrice : 0;
+    recordClaim(position_address, feesUsd);
+    updateSandboxCash(creditedSol, `Claim fees from ${tracked.pool_name || tracked.pool}`);
+    _positionsCacheAt = 0;
+
+    return {
+      success: true,
+      sandbox: true,
+      position: position_address,
+      fees_claimed_usd: roundUsd(feesUsd),
+      sol_credited: roundSol(creditedSol),
+      message: "SANDBOX — virtual fees claimed",
+    };
+  }
+
   if (process.env.DRY_RUN === "true") {
     return { dry_run: true, would_claim: position_address, message: "DRY RUN — no transaction sent" };
   }
@@ -722,6 +1061,63 @@ export async function claimFees({ position_address }) {
 // ─── Close Position ────────────────────────────────────────────
 export async function closePosition({ position_address, reason }) {
   position_address = normalizeMint(position_address);
+  if (isSandboxMode()) {
+    const tracked = getTrackedPosition(position_address);
+    if (!tracked || tracked.closed || !tracked.sandbox_mode) {
+      return { success: false, error: "Sandbox position not found" };
+    }
+
+    const pos = await buildSandboxPositionView(tracked);
+    const solPrice = await getSolUsdPrice();
+    const payoutUsd = Number(pos.total_value_true_usd || 0) + Number(pos.unclaimed_fees_true_usd || 0);
+    const payoutSol = solPrice > 0 ? payoutUsd / solPrice : 0;
+
+    if ((pos.unclaimed_fees_true_usd || 0) > 0) {
+      recordClaim(position_address, pos.unclaimed_fees_true_usd);
+    }
+    updateSandboxCash(payoutSol, `Close ${tracked.pool_name || tracked.pool}`);
+    recordClose(position_address, reason || "sandbox decision");
+    _positionsCacheAt = 0;
+
+    const minutesHeld = tracked.deployed_at
+      ? Math.max(0, Math.floor((Date.now() - new Date(tracked.deployed_at).getTime()) / 60000))
+      : 0;
+    const minutesOOR = tracked.out_of_range_since
+      ? Math.max(0, Math.floor((Date.now() - new Date(tracked.out_of_range_since).getTime()) / 60000))
+      : 0;
+
+    await recordPerformance({
+      position: position_address,
+      pool: tracked.pool,
+      pool_name: tracked.pool_name || tracked.pool.slice(0, 8),
+      strategy: tracked.strategy,
+      bin_range: tracked.bin_range,
+      bin_step: tracked.bin_step || null,
+      volatility: tracked.volatility || null,
+      fee_tvl_ratio: tracked.fee_tvl_ratio || null,
+      organic_score: tracked.organic_score || null,
+      amount_sol: tracked.amount_sol,
+      fees_earned_usd: pos.sandbox_model?.total_fees_earned_usd ?? pos.unclaimed_fees_true_usd ?? 0,
+      final_value_usd: pos.total_value_true_usd ?? 0,
+      initial_value_usd: tracked.initial_value_usd || 0,
+      minutes_in_range: Math.max(0, minutesHeld - minutesOOR),
+      minutes_held: minutesHeld,
+      close_reason: reason || "sandbox decision",
+    });
+
+    return {
+      success: true,
+      sandbox: true,
+      position: position_address,
+      pool: tracked.pool,
+      pool_name: tracked.pool_name || null,
+      pnl_usd: pos.pnl_true_usd,
+      pnl_pct: pos.pnl_pct,
+      sol_received: roundSol(payoutSol),
+      message: "SANDBOX — virtual position closed",
+    };
+  }
+
   if (process.env.DRY_RUN === "true") {
     return { dry_run: true, would_close: position_address, message: "DRY RUN — no transaction sent" };
   }

@@ -429,7 +429,7 @@ async function runSafetyChecks(name, args) {
       }
 
       // Check SOL balance
-      if (process.env.DRY_RUN !== "true") {
+      if (process.env.DRY_RUN !== "true" || config.sandbox.enabled) {
         const balance = await getWalletBalances();
         const gasReserve = config.management.gasReserve;
         const minRequired = amountY + gasReserve;

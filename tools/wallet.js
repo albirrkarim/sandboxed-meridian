@@ -8,6 +8,7 @@ import {
 import bs58 from "bs58";
 import { log } from "../logger.js";
 import { config } from "../config.js";
+import { getSandboxAccount } from "../state.js";
 
 let _connection = null;
 let _wallet = null;
@@ -25,16 +26,76 @@ function getWallet() {
   return _wallet;
 }
 
-const JUPITER_PRICE_API = "https://api.jup.ag/price/v3";
+const JUPITER_PRICE_APIS = [
+  "https://api.jup.ag/price/v3",
+  "https://lite-api.jup.ag/price/v3",
+];
 const JUPITER_ULTRA_API = "https://api.jup.ag/ultra/v1";
 const JUPITER_QUOTE_API = "https://api.jup.ag/swap/v1";
 const JUPITER_API_KEY = "b15d42e9-e0e4-4f90-a424-ae41ceeaa382";
+
+function roundUsd(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function roundSol(value) {
+  return Math.round((Number(value) || 0) * 1e6) / 1e6;
+}
+
+function getWalletLabel() {
+  try {
+    return getWallet().publicKey.toString();
+  } catch {
+    return config.sandbox.enabled ? "sandbox-paper-wallet" : null;
+  }
+}
+
+export async function getSolUsdPrice() {
+  for (const baseUrl of JUPITER_PRICE_APIS) {
+    try {
+      const res = await fetch(`${baseUrl}?ids=${config.tokens.SOL}`);
+      if (!res.ok) throw new Error(`Jupiter price API ${res.status}`);
+      const data = await res.json();
+      const entry = data?.[config.tokens.SOL] || data?.data?.[config.tokens.SOL];
+      const price = Number(entry?.usdPrice ?? entry?.price ?? 0);
+      if (Number.isFinite(price) && price > 0) return price;
+    } catch (error) {
+      log("wallet_warn", `Failed to fetch SOL price from ${baseUrl}: ${error.message}`);
+    }
+  }
+
+  return 0;
+}
 
 /**
  * Get current wallet balances: SOL, USDC, and all SPL tokens using Helius Wallet API.
  * Returns USD-denominated values provided by Helius.
  */
 export async function getWalletBalances() {
+  if (config.sandbox.enabled) {
+    const sandbox = getSandboxAccount();
+    const solPrice = await getSolUsdPrice();
+    const cashSol = roundSol(sandbox.cash_sol || 0);
+    const cashUsd = roundUsd(cashSol * solPrice);
+    const equityUsd = roundUsd(sandbox.current_equity_usd ?? cashUsd);
+    const equitySol = roundSol(sandbox.current_equity_sol ?? cashSol);
+
+    return {
+      wallet: getWalletLabel(),
+      sol: cashSol,
+      available_sol: cashSol,
+      sol_price: roundUsd(solPrice),
+      sol_usd: cashUsd,
+      usdc: 0,
+      tokens: [],
+      total_usd: equityUsd,
+      equity_usd: equityUsd,
+      equity_sol: equitySol,
+      initial_balance_sol: roundSol(sandbox.initial_balance_sol || 0),
+      sandbox: true,
+    };
+  }
+
   let walletAddress;
   try {
     walletAddress = getWallet().publicKey.toString();
@@ -127,6 +188,18 @@ export async function swapToken({
 }) {
   input_mint  = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
+
+  if (config.sandbox.enabled) {
+    return {
+      success: true,
+      sandbox: true,
+      message: "SANDBOX — virtual swap skipped",
+      input_mint,
+      output_mint,
+      amount_in: amount,
+      amount_out: amount,
+    };
+  }
 
   if (process.env.DRY_RUN === "true") {
     return {

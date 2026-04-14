@@ -16,6 +16,8 @@ if (u.llmModel)  process.env.LLM_MODEL          ||= u.llmModel;
 if (u.llmBaseUrl) process.env.LLM_BASE_URL      ||= u.llmBaseUrl;
 if (u.llmApiKey)  process.env.LLM_API_KEY       ||= u.llmApiKey;
 if (u.dryRun !== undefined) process.env.DRY_RUN ||= String(u.dryRun);
+if (u.sandboxMode !== undefined) process.env.SANDBOX_MODE ||= String(u.sandboxMode);
+if (u.sandboxInitialBalanceSol !== undefined) process.env.SANDBOX_INITIAL_BALANCE_SOL ||= String(u.sandboxInitialBalanceSol);
 
 export const config = {
   // ─── Risk Limits ─────────────────────────
@@ -95,6 +97,14 @@ export const config = {
     managementModel: u.managementModel ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
     screeningModel:  u.screeningModel  ?? process.env.LLM_MODEL ?? "openrouter/hunter-alpha",
     generalModel:    u.generalModel    ?? process.env.LLM_MODEL ?? "openrouter/healer-alpha",
+  },
+
+  sandbox: {
+    enabled: String(u.sandboxMode ?? process.env.SANDBOX_MODE ?? "false") === "true",
+    initialBalanceSol: Number(u.sandboxInitialBalanceSol ?? process.env.SANDBOX_INITIAL_BALANCE_SOL ?? 1),
+    feeCapturePct: Number(u.sandboxFeeCapturePct ?? 65),
+    priceExposurePct: Number(u.sandboxPriceExposurePct ?? 35),
+    outOfRangePenaltyPerBinPct: Number(u.sandboxOutOfRangePenaltyPerBinPct ?? 0.4),
   },
 
   // ─── Common Token Mints ────────────────

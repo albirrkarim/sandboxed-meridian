@@ -5,6 +5,8 @@
   "llmApiKey": "",
   "llmModel": "minimax/minimax-m2.7",
   "dryRun": true,
+  "sandboxMode": false,
+  "sandboxInitialBalanceSol": 1,
 
   "deployAmountSol": 0.5,
   "maxPositions": 3,

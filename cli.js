@@ -592,10 +592,12 @@ switch (subcommand) {
   // ── performance ──────────────────────────────────────────────────
   case "performance": {
     const { getPerformanceHistory, getPerformanceSummary } = await import("./lessons.js");
+    const { getSandboxDailyPerformance } = await import("./state.js");
     const limit = flags.limit ? parseInt(flags.limit) : 200;
     const history = getPerformanceHistory({ hours: 999999, limit });
     const summary = getPerformanceSummary();
-    out({ summary, ...history });
+    const sandbox = getSandboxDailyPerformance({ limit });
+    out({ summary, ...history, sandbox });
     break;
   }
 

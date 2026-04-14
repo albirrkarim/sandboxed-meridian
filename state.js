@@ -10,11 +10,29 @@
 
 import fs from "fs";
 import { log } from "./logger.js";
+import { config } from "./config.js";
 
 const STATE_FILE = "./state.json";
 
 const MAX_RECENT_EVENTS = 20;
 const MAX_INSTRUCTION_LENGTH = 280;
+
+function defaultState() {
+  return {
+    positions: {},
+    recentEvents: [],
+    lastUpdated: null,
+    sandbox: {
+      initial_balance_sol: null,
+      cash_sol: null,
+      current_equity_usd: null,
+      current_equity_sol: null,
+      current_positions_value_usd: 0,
+      current_unclaimed_fees_usd: 0,
+      daily_equity: {},
+    },
+  };
+}
 
 function sanitizeStoredText(text, maxLen = MAX_INSTRUCTION_LENGTH) {
   if (text == null) return null;
@@ -29,13 +47,24 @@ function sanitizeStoredText(text, maxLen = MAX_INSTRUCTION_LENGTH) {
 
 function load() {
   if (!fs.existsSync(STATE_FILE)) {
-    return { positions: {}, recentEvents: [], lastUpdated: null };
+    return defaultState();
   }
   try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+    return {
+      ...defaultState(),
+      ...parsed,
+      positions: parsed.positions || {},
+      recentEvents: parsed.recentEvents || [],
+      sandbox: {
+        ...defaultState().sandbox,
+        ...(parsed.sandbox || {}),
+        daily_equity: parsed.sandbox?.daily_equity || {},
+      },
+    };
   } catch (err) {
     log("state_error", `Failed to read state.json: ${err.message}`);
-    return { positions: {}, lastUpdated: null };
+    return defaultState();
   }
 }
 
@@ -46,6 +75,119 @@ function save(state) {
   } catch (err) {
     log("state_error", `Failed to write state.json: ${err.message}`);
   }
+}
+
+function roundUsd(value) {
+  return Math.round((Number(value) || 0) * 100) / 100;
+}
+
+function roundSol(value) {
+  return Math.round((Number(value) || 0) * 1e6) / 1e6;
+}
+
+function ensureSandboxState(state) {
+  if (!state.sandbox) state.sandbox = defaultState().sandbox;
+
+  let changed = false;
+  const configuredInitial = Number(config.sandbox?.initialBalanceSol ?? 0);
+  if (!Number.isFinite(state.sandbox.initial_balance_sol) || state.sandbox.initial_balance_sol == null) {
+    state.sandbox.initial_balance_sol = roundSol(Math.max(0, configuredInitial));
+    changed = true;
+  }
+  if (!Number.isFinite(state.sandbox.cash_sol) || state.sandbox.cash_sol == null) {
+    state.sandbox.cash_sol = roundSol(Math.max(0, state.sandbox.initial_balance_sol));
+    changed = true;
+  }
+  if (!state.sandbox.daily_equity || typeof state.sandbox.daily_equity !== "object") {
+    state.sandbox.daily_equity = {};
+    changed = true;
+  }
+  return changed;
+}
+
+export function getSandboxAccount() {
+  const state = load();
+  const changed = ensureSandboxState(state);
+  if (changed) save(state);
+  return { ...state.sandbox };
+}
+
+export function updateSandboxCash(deltaSol, reason = "") {
+  const state = load();
+  ensureSandboxState(state);
+  state.sandbox.cash_sol = roundSol(Math.max(0, (state.sandbox.cash_sol || 0) + (Number(deltaSol) || 0)));
+  if (reason) {
+    pushEvent(state, {
+      action: "sandbox_cash",
+      delta_sol: roundSol(deltaSol),
+      reason,
+    });
+  }
+  save(state);
+  return { ...state.sandbox };
+}
+
+export function setSandboxEquitySnapshot({
+  equity_usd,
+  equity_sol,
+  cash_sol,
+  open_positions = 0,
+  positions_value_usd = 0,
+  unclaimed_fees_usd = 0,
+}) {
+  const state = load();
+  ensureSandboxState(state);
+
+  state.sandbox.current_equity_usd = roundUsd(equity_usd);
+  state.sandbox.current_equity_sol = roundSol(equity_sol);
+  state.sandbox.cash_sol = roundSol(cash_sol);
+  state.sandbox.current_positions_value_usd = roundUsd(positions_value_usd);
+  state.sandbox.current_unclaimed_fees_usd = roundUsd(unclaimed_fees_usd);
+
+  const date = new Date().toISOString().slice(0, 10);
+  state.sandbox.daily_equity[date] = {
+    date,
+    equity_usd: roundUsd(equity_usd),
+    equity_sol: roundSol(equity_sol),
+    cash_sol: roundSol(cash_sol),
+    open_positions,
+    positions_value_usd: roundUsd(positions_value_usd),
+    unclaimed_fees_usd: roundUsd(unclaimed_fees_usd),
+    updated_at: new Date().toISOString(),
+  };
+
+  save(state);
+  return state.sandbox.daily_equity[date];
+}
+
+export function getSandboxDailyPerformance({ limit = 30 } = {}) {
+  const state = load();
+  ensureSandboxState(state);
+
+  const rows = Object.values(state.sandbox.daily_equity || {})
+    .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+
+  const enriched = rows.map((row, index) => {
+    const prev = index > 0 ? rows[index - 1] : null;
+    const pnlUsd = prev ? roundUsd((row.equity_usd || 0) - (prev.equity_usd || 0)) : 0;
+    const pnlPct = prev && prev.equity_usd > 0
+      ? roundUsd((pnlUsd / prev.equity_usd) * 100)
+      : null;
+
+    return {
+      ...row,
+      pnl_usd: pnlUsd,
+      pnl_pct: pnlPct,
+    };
+  });
+
+  return {
+    initial_balance_sol: roundSol(state.sandbox.initial_balance_sol || 0),
+    cash_sol: roundSol(state.sandbox.cash_sol || 0),
+    current_equity_usd: roundUsd(state.sandbox.current_equity_usd || 0),
+    current_equity_sol: roundSol(state.sandbox.current_equity_sol || 0),
+    days: enriched.slice(-limit),
+  };
 }
 
 // ─── Position Registry ─────────────────────────────────────────
@@ -68,6 +210,10 @@ export function trackPosition({
   organic_score,
   initial_value_usd,
   signal_snapshot = null,
+  base_mint = null,
+  sandbox_mode = false,
+  sandbox_entry_pool_price = null,
+  sandbox_entry_sol_price = null,
 }) {
   const state = load();
   state.positions[position] = {
@@ -85,6 +231,10 @@ export function trackPosition({
     initial_fee_tvl_24h: fee_tvl_ratio,
     organic_score,
     initial_value_usd,
+    base_mint,
+    sandbox_mode,
+    sandbox_entry_pool_price,
+    sandbox_entry_sol_price,
     signal_snapshot: signal_snapshot || null,
     deployed_at: new Date().toISOString(),
     out_of_range_since: null,
@@ -354,6 +504,12 @@ export function getStateSummary() {
     open_positions: open.length,
     closed_positions: closed.length,
     total_fees_claimed_usd: Math.round(totalFeesClaimed * 100) / 100,
+    sandbox: config.sandbox?.enabled ? {
+      initial_balance_sol: roundSol(state.sandbox?.initial_balance_sol || 0),
+      cash_sol: roundSol(state.sandbox?.cash_sol || 0),
+      current_equity_usd: roundUsd(state.sandbox?.current_equity_usd || 0),
+      current_equity_sol: roundSol(state.sandbox?.current_equity_sol || 0),
+    } : null,
     positions: open.map((p) => ({
       position: p.position,
       pool: p.pool,
@@ -497,6 +653,8 @@ export function setLastBriefingDate() {
 const SYNC_GRACE_MS = 5 * 60_000; // don't auto-close positions deployed < 5 min ago
 
 export function syncOpenPositions(active_addresses) {
+  if (config.sandbox?.enabled) return;
+
   const state = load();
   const activeSet = new Set(active_addresses);
   let changed = false;

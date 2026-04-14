@@ -11,6 +11,8 @@
     "setup": "node setup.js",
     "start": "node index.js",
     "dev": "DRY_RUN=true node index.js",
+    "sandbox:reset": "rm -f state.json lessons.json",
+    "sandbox:performance": "node cli.js performance",
     "test:screen": "node test/test-screening.js",
     "test:agent": "DRY_RUN=true node test/test-agent.js",
     "postinstall": "node scripts/patch-anchor.js"
